@@ -660,6 +660,22 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   pthread_mutex_lock(&strmh->cb_mutex);
 
   (void)clock_gettime(CLOCK_MONOTONIC, &strmh->capture_time_finished);
+  
+  /* Capture CLOCK_BOOTTIME timestamp for frame finish */
+  struct timespec boottime_ts;
+  if (clock_gettime(CLOCK_BOOTTIME, &boottime_ts) == 0) {
+    strmh->capture_boottime_finished = (uint64_t)boottime_ts.tv_sec * 1000000000ULL + (uint64_t)boottime_ts.tv_nsec;
+  } else {
+    strmh->capture_boottime_finished = 0;
+  }
+
+  /* Capture CLOCK_REALTIME timestamp for frame finish */
+  struct timespec realtime_ts;
+  if (clock_gettime(CLOCK_REALTIME, &realtime_ts) == 0) {
+    strmh->capture_realtime_finished = (uint64_t)realtime_ts.tv_sec * 1000000000ULL + (uint64_t)realtime_ts.tv_nsec;
+  } else {
+    strmh->capture_realtime_finished = 0;
+  }
 
   /* swap the buffers */
   tmp_buf = strmh->holdbuf;
@@ -1368,6 +1384,8 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
 
   frame->sequence = strmh->hold_seq;
   frame->capture_time_finished = strmh->capture_time_finished;
+  frame->capture_boottime_finished = strmh->capture_boottime_finished;
+  frame->capture_realtime_finished = strmh->capture_realtime_finished;
 
   /* copy the image data from the hold buffer to the frame (unnecessary extra buf?) */
   if (frame->data_bytes < strmh->hold_bytes) {

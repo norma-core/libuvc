@@ -471,6 +471,10 @@ typedef struct uvc_frame {
   struct timeval capture_time;
   /** Estimate of system time when the device finished receiving the image */
   struct timespec capture_time_finished;
+  /** Estimate of CLOCK_BOOTTIME when the device finished receiving the image (in ns) */
+  uint64_t capture_boottime_finished;
+  /** Estimate of CLOCK_REALTIME when the device finished receiving the image (in ns) */
+  uint64_t capture_realtime_finished;
   /** Handle on the device that produced the image.
    * @warning You must not call any uvc_* functions during a callback. */
   uvc_device_handle_t *source;

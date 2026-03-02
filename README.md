@@ -1,3 +1,24 @@
+# libuvc (Enhanced Fork)
+
+This is a fork of [libuvc](https://github.com/libuvc/libuvc) with additional timestamp enhancements.
+
+## Enhancements in This Fork
+
+### Additional Timestamp Fields
+- **`capture_boottime_finished`**: Monotonic timestamp (CLOCK_BOOTTIME) in nanoseconds when frame capture completes
+- **`capture_realtime_finished`**: Wall-clock timestamp (CLOCK_REALTIME) in nanoseconds when frame capture completes
+
+These additional timestamps complement the existing `capture_time_finished` field, providing:
+- Monotonic time reference that accounts for system suspend/resume (CLOCK_BOOTTIME)
+- Wall-clock time for absolute timestamp correlation (CLOCK_REALTIME)
+- Improved frame timing precision for applications requiring accurate temporal synchronization
+
+The new fields are automatically populated in all frame operations and conversions.
+
+---
+
+## Original libuvc Description
+
 `libuvc` is a cross-platform library for USB video devices, built atop `libusb`.
 It enables fine-grained control over USB video devices exporting the standard USB Video Class
 (UVC) interface, enabling developers to write drivers for previously unsupported devices,

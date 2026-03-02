@@ -262,6 +262,10 @@ struct uvc_stream_handle {
   struct uvc_frame frame;
   enum uvc_frame_format frame_format;
   struct timespec capture_time_finished;
+  /** CLOCK_BOOTTIME when device finished receiving (in ns) */
+  uint64_t capture_boottime_finished;
+  /** CLOCK_REALTIME when device finished receiving (in ns) */
+  uint64_t capture_realtime_finished;
 
   /* raw metadata buffer if available */
   uint8_t *meta_outbuf, *meta_holdbuf;

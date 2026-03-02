@@ -1,6 +1,7 @@
 Software License Agreement (BSD License)
 
 Copyright (C) 2010-2015 Ken Tossell
+Copyright (C) 2026 NormaCore.Dev (Modified version)
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
