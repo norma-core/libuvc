@@ -144,6 +144,8 @@ static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
 
   if (out->frame_format == UVC_FRAME_FORMAT_RGB)
     dinfo.out_color_space = JCS_RGB;
+  else if (out->frame_format == UVC_FRAME_FORMAT_BGR)
+    dinfo.out_color_space = JCS_EXT_BGR;
   else if (out->frame_format == UVC_FRAME_FORMAT_GRAY8)
     dinfo.out_color_space = JCS_GRAYSCALE;
   else
@@ -152,6 +154,28 @@ static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
   dinfo.dct_method = JDCT_IFAST;
 
   jpeg_start_decompress(&dinfo);
+
+  /* The output buffer was sized by the caller from the frame's declared
+     width and height, which come from the negotiated format. The JPEG's own
+     dimensions come from the frame data, which a broken or hostile device
+     controls independently, so a frame can claim one size and carry a larger
+     picture. Decoding it would write past the end of the buffer, since the
+     loop below advances by out->step per scanline and runs to libjpeg's
+     output_height. Reject the mismatch rather than resizing: the caller
+     allocated for the declared geometry and expects a frame of that size.
+
+     Checked after jpeg_start_decompress(), which is where output_width,
+     output_height and output_components take their final values. */
+  if (dinfo.output_width != out->width ||
+      dinfo.output_height != out->height ||
+      dinfo.output_components != (out->frame_format == UVC_FRAME_FORMAT_GRAY8 ? 1 : 3)) {
+    UVC_DEBUG("MJPEG frame is %ux%u with %d components, expected %ux%u",
+              (unsigned)dinfo.output_width, (unsigned)dinfo.output_height,
+              dinfo.output_components,
+              (unsigned)out->width, (unsigned)out->height);
+    jpeg_abort_decompress(&dinfo);
+    goto fail;
+  }
 
   lines_read = 0;
   while (dinfo.output_scanline < dinfo.output_height) {
@@ -171,6 +195,34 @@ fail:
   return UVC_ERROR_OTHER;
 }
 
+
+/** @brief Convert an MJPEG frame to BGR
+ * @ingroup frame
+ *
+ * @param in MJPEG frame
+ * @param out BGR frame
+ */
+uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out) {
+  if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
+    return UVC_ERROR_NO_MEM;
+
+  out->width = in->width;
+  out->height = in->height;
+  out->frame_format = UVC_FRAME_FORMAT_BGR;
+  out->step = in->width * 3;
+  out->sequence = in->sequence;
+  out->capture_time = in->capture_time;
+  out->capture_time_finished = in->capture_time_finished;
+  out->capture_boottime_finished = in->capture_boottime_finished;
+  out->capture_realtime_finished = in->capture_realtime_finished;
+  out->source = in->source;
+
+  return uvc_mjpeg_convert(in, out);
+}
+
 /** @brief Convert an MJPEG frame to RGB
  * @ingroup frame
  *
@@ -181,7 +233,7 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -208,7 +260,7 @@ uvc_error_t uvc_mjpeg2gray(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height) < 0)
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;

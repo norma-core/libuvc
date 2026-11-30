@@ -1,0 +1,270 @@
+/** @file test_stream.cc
+ * @brief Tests for the payload header parser in src/stream.c.
+ *
+ * _uvc_process_payload() runs on every USB packet of every frame, and the
+ * header it reads is entirely device-supplied: a length, a flags byte, and
+ * optional PTS and SCR fields whose presence the flags announce.
+ *
+ * Nothing here needs USB. The function reads a few fields from the stream
+ * handle and calls _uvc_swap_buffers() on end-of-frame, which only swaps
+ * pointers under a mutex, so a hand-built handle is enough.
+ */
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "libuvc/libuvc.h"
+#include "libuvc/libuvc_internal.h"
+
+extern "C" void _uvc_process_payload(uvc_stream_handle_t *strmh,
+                                     uint8_t *payload, size_t payload_len);
+extern "C" void _uvc_populate_frame(uvc_stream_handle_t *strmh);
+
+namespace {
+
+constexpr size_t kFrameBytes = 4096;
+
+/** A stream handle with just enough set up to run the payload parser. */
+class StreamFixture {
+ public:
+  StreamFixture(int is_isight = 0) {
+    std::memset(&devh_, 0, sizeof(devh_));
+    devh_.is_isight = is_isight;
+
+    std::memset(&strmh_, 0, sizeof(strmh_));
+    strmh_.devh = &devh_;
+    strmh_.cur_ctrl.dwMaxVideoFrameSize = kFrameBytes;
+    outbuf_.resize(kFrameBytes);
+    holdbuf_.resize(kFrameBytes);
+    meta_outbuf_.resize(LIBUVC_XFER_META_BUF_SIZE);
+    meta_holdbuf_.resize(LIBUVC_XFER_META_BUF_SIZE);
+    strmh_.outbuf = outbuf_.data();
+    strmh_.holdbuf = holdbuf_.data();
+    strmh_.meta_outbuf = meta_outbuf_.data();
+    strmh_.meta_holdbuf = meta_holdbuf_.data();
+
+    pthread_mutex_init(&strmh_.cb_mutex, nullptr);
+    pthread_cond_init(&strmh_.cb_cond, nullptr);
+  }
+
+  ~StreamFixture() {
+    pthread_cond_destroy(&strmh_.cb_cond);
+    pthread_mutex_destroy(&strmh_.cb_mutex);
+  }
+
+  /** Feed a payload, copied to an exact-sized buffer so an overread lands
+   * in a redzone rather than in adjacent test data. */
+  void Process(const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> exact(payload);
+    _uvc_process_payload(&strmh_, exact.data(), exact.size());
+  }
+
+  uvc_stream_handle_t *handle() { return &strmh_; }
+
+ private:
+  uvc_device_handle_t devh_;
+  uvc_stream_handle_t strmh_;
+  std::vector<uint8_t> outbuf_, holdbuf_, meta_outbuf_, meta_holdbuf_;
+};
+
+/* ABS_FMT entries (ANY, UNCOMPRESSED, COMPRESSED) are groups, not real
+ * formats, and their GUID is all zeros. They used to be flagged as concrete
+ * formats, so a format descriptor with an all-zero GUID matched them all and
+ * uvc_get_stream_ctrl_format_size() went on to claim the interface and
+ * negotiate it. No match means it returns before any USB traffic, so a
+ * hand-built handle is enough. */
+TEST(FrameFormatMatch, NullGuidDoesNotMatchAbstractFormats) {
+  uint32_t intervals[] = {333333, 0};
+  uvc_frame_desc_t frame;
+  std::memset(&frame, 0, sizeof(frame));
+  frame.prev = &frame;
+  frame.wWidth = 640;
+  frame.wHeight = 480;
+  frame.intervals = intervals;
+
+  uvc_format_desc_t format;
+  std::memset(&format, 0, sizeof(format));
+  format.prev = &format;
+  format.bDescriptorSubtype = UVC_VS_FORMAT_UNCOMPRESSED;
+  format.frame_descs = &frame;
+  frame.parent = &format;
+
+  uvc_streaming_interface_t stream_if;
+  std::memset(&stream_if, 0, sizeof(stream_if));
+  stream_if.prev = &stream_if;
+  stream_if.format_descs = &format;
+  format.parent = &stream_if;
+
+  uvc_device_info_t info;
+  std::memset(&info, 0, sizeof(info));
+  info.stream_ifs = &stream_if;
+
+  uvc_device_handle_t devh;
+  std::memset(&devh, 0, sizeof(devh));
+  devh.info = &info;
+
+  for (enum uvc_frame_format cf :
+       {UVC_FRAME_FORMAT_ANY, UVC_FRAME_FORMAT_UNCOMPRESSED,
+        UVC_FRAME_FORMAT_COMPRESSED}) {
+    uvc_stream_ctrl_t ctrl;
+    EXPECT_EQ(UVC_ERROR_INVALID_MODE,
+              uvc_get_stream_ctrl_format_size(&devh, &ctrl, cf, 640, 480, 0))
+        << "format " << cf;
+  }
+}
+
+/* The PTS and SCR flags announce fields that follow the two-byte header, but
+ * setting a flag does not make the bytes exist: bLength has to cover them.
+ * The parser checked header_len against payload_len and then read the fields
+ * regardless, so a two-byte packet with either flag set read past the end.
+ * Found by fuzz_payload within seconds. */
+TEST(PayloadHeader, PtsFlagOnShortHeaderIsRejected) {
+  StreamFixture f;
+  /* bLength=2, bmHeaderInfo=PTS. No room for the 4-byte PTS. */
+  f.Process({0x02, UVC_STREAM_PTS});
+  EXPECT_EQ(f.handle()->pts, 0u);
+}
+
+TEST(PayloadHeader, ScrFlagOnShortHeaderIsRejected) {
+  StreamFixture f;
+  /* bLength=2, bmHeaderInfo=SCR. No room for the 6-byte SCR. */
+  f.Process({0x02, UVC_STREAM_SCR});
+  EXPECT_EQ(f.handle()->last_scr, 0u);
+}
+
+TEST(PayloadHeader, PtsAndScrTogetherOnShortHeaderAreRejected) {
+  StreamFixture f;
+  f.Process({0x02, uint8_t(UVC_STREAM_PTS | UVC_STREAM_SCR)});
+  EXPECT_EQ(f.handle()->pts, 0u);
+  EXPECT_EQ(f.handle()->last_scr, 0u);
+}
+
+/** A header that does declare room for PTS is parsed. */
+TEST(PayloadHeader, WellFormedPtsIsAccepted) {
+  StreamFixture f;
+  /* bLength=6: two header bytes plus a 4-byte PTS of 0x04030201. */
+  f.Process({0x06, UVC_STREAM_PTS, 0x01, 0x02, 0x03, 0x04});
+  EXPECT_EQ(f.handle()->pts, 0x04030201u);
+}
+
+/** And one declaring both fields. */
+TEST(PayloadHeader, WellFormedPtsAndScrAreAccepted) {
+  StreamFixture f;
+  /* bLength=12: 2 + 4 (PTS) + 6 (SCR). */
+  f.Process({0x0c, uint8_t(UVC_STREAM_PTS | UVC_STREAM_SCR),
+             0x01, 0x02, 0x03, 0x04,
+             0x05, 0x06, 0x07, 0x08, 0x09, 0x0a});
+  EXPECT_EQ(f.handle()->pts, 0x04030201u);
+  EXPECT_EQ(f.handle()->last_scr, 0x08070605u);
+}
+
+/** A header longer than the packet is refused outright. */
+TEST(PayloadHeader, HeaderLongerThanPayloadIsRejected) {
+  StreamFixture f;
+  f.Process({0xff, 0x00, 0x00, 0x00});
+  EXPECT_EQ(f.handle()->got_bytes, 0u);
+}
+
+/** The error bit means the packet is to be dropped, not parsed. */
+TEST(PayloadHeader, ErrorBitDropsThePacket) {
+  StreamFixture f;
+  f.Process({0x02, UVC_STREAM_ERR, 0xaa, 0xbb, 0xcc});
+  EXPECT_EQ(f.handle()->got_bytes, 0u);
+}
+
+/** An empty transfer is ignored rather than dereferenced. */
+TEST(PayloadHeader, EmptyPayloadIsIgnored) {
+  StreamFixture f;
+  f.Process({});
+  EXPECT_EQ(f.handle()->got_bytes, 0u);
+}
+
+/** Image data is copied out and counted. */
+TEST(PayloadHeader, ImageDataIsAccumulated) {
+  StreamFixture f;
+  f.Process({0x02, 0x00, 0x11, 0x22, 0x33, 0x44});
+  EXPECT_EQ(f.handle()->got_bytes, 4u);
+}
+
+/* got_bytes is clamped against dwMaxVideoFrameSize, but the clamp subtracted
+ * the other way round, which underflows once the frame is exactly full --
+ * both operands are size_t. Feed a full frame, then more. */
+TEST(PayloadHeader, DataBeyondFrameSizeDoesNotUnderflowTheClamp) {
+  StreamFixture f;
+
+  std::vector<uint8_t> full{0x02, 0x00};
+  full.resize(2 + kFrameBytes, 0x5a);
+  f.Process(full);
+
+  /* The frame is now full or has been published; either way another packet
+     must not compute a negative amount of space left. */
+  f.Process({0x02, 0x00, 0x11, 0x22, 0x33, 0x44});
+  EXPECT_LE(f.handle()->got_bytes, kFrameBytes);
+}
+
+/* Metadata is clamped the same way and had the same underflow. */
+TEST(PayloadHeader, MetadataBeyondBufferDoesNotUnderflowTheClamp) {
+  StreamFixture f;
+
+  /* bLength claims a long header, all of it metadata past the 2-byte
+     prefix. Repeat until the metadata buffer is well past full. */
+  std::vector<uint8_t> packet{0xff, 0x00};
+  packet.resize(0xff, 0x5a);
+
+  for (int i = 0; i < (LIBUVC_XFER_META_BUF_SIZE / 0xff) + 4; ++i)
+    f.Process(packet);
+
+  EXPECT_LE(f.handle()->meta_got_bytes, size_t(LIBUVC_XFER_META_BUF_SIZE));
+}
+
+/** The iSight quirk takes a different path through the same header logic. */
+TEST(PayloadHeader, IsightShortPayloadIsSafe) {
+  StreamFixture f(/*is_isight=*/1);
+  f.Process({0x02, UVC_STREAM_SCR});
+  f.Process({0x02, uint8_t(UVC_STREAM_PTS | UVC_STREAM_SCR)});
+  EXPECT_LE(f.handle()->got_bytes, kFrameBytes);
+}
+
+/* uvc_frame_t documents source as the device that produced the image, so
+ * one callback serving several cameras can tell their frames apart, but
+ * nothing ever set it: callbacks always saw NULL (libuvc/libuvc#268). */
+TEST(PopulateFrame, SourceIsTheDeviceHandle) {
+  StreamFixture f;
+  uvc_stream_handle_t *strmh = f.handle();
+
+  uvc_frame_desc_t frame_desc{};
+  frame_desc.bFrameIndex = 1;
+  frame_desc.wWidth = 4;
+  frame_desc.wHeight = 2;
+  uvc_format_desc_t format_desc{};
+  format_desc.bFormatIndex = 1;
+  format_desc.frame_descs = &frame_desc;
+  uvc_streaming_interface_t stream_if{};
+  stream_if.format_descs = &format_desc;
+
+  strmh->stream_if = &stream_if;
+  strmh->cur_ctrl.bFormatIndex = 1;
+  strmh->cur_ctrl.bFrameIndex = 1;
+  strmh->frame_format = UVC_FRAME_FORMAT_YUYV;
+  strmh->hold_bytes = 16;
+
+  _uvc_populate_frame(strmh);
+
+  EXPECT_EQ(strmh->frame.source, strmh->devh);
+  EXPECT_NE(strmh->frame.source, nullptr);
+  EXPECT_EQ(strmh->frame.width, 4u);
+  free(strmh->frame.data);
+}
+
+}  // namespace
+
+TEST(FrameFormatForGuid, Gray8MatchesY800AndY8) {
+  uint8_t y800[16] = {'Y', '8', '0', '0', 0x00, 0x00, 0x10, 0x00,
+                      0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71};
+  uint8_t y8[16] = {'Y', '8', ' ', ' ', 0x00, 0x00, 0x10, 0x00,
+                    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71};
+  EXPECT_EQ(UVC_FRAME_FORMAT_GRAY8, uvc_frame_format_for_guid(y800));
+  EXPECT_EQ(UVC_FRAME_FORMAT_GRAY8, uvc_frame_format_for_guid(y8));
+}

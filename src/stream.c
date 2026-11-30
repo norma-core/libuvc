@@ -82,6 +82,8 @@ struct format_table_entry {
   uint8_t guid[16];
   int children_count;
   enum uvc_frame_format *children;
+  /* Alternative GUID some devices report for the same format, or NULL */
+  const uint8_t *alt_guid;
 };
 
 struct format_table_entry *_get_format_entry(enum uvc_frame_format format) {
@@ -89,7 +91,7 @@ struct format_table_entry *_get_format_entry(enum uvc_frame_format format) {
     case _fmt: { \
     static enum uvc_frame_format _fmt##_children[] = __VA_ARGS__; \
     static struct format_table_entry _fmt##_entry = { \
-      _fmt, 0, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, _num, _fmt##_children }; \
+      _fmt, 1, {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}, _num, _fmt##_children }; \
     return &_fmt##_entry; }
 
   #define FMT(_fmt, ...) \
@@ -98,27 +100,44 @@ struct format_table_entry *_get_format_entry(enum uvc_frame_format format) {
       _fmt, 0, __VA_ARGS__, 0, NULL }; \
     return &_fmt##_entry; }
 
+  /* Format also known under an alternative GUID. Both GUIDs are wrapped in
+   * parentheses so their commas do not split the macro arguments. */
+  #define UNPAREN(...) __VA_ARGS__
+  #define FMT_ALT(_fmt, _guid, _alt) \
+    case _fmt: { \
+    static const uint8_t _fmt##_alt_guid[16] = UNPAREN _alt; \
+    static struct format_table_entry _fmt##_entry = { \
+      _fmt, 0, UNPAREN _guid, 0, NULL, _fmt##_alt_guid }; \
+    return &_fmt##_entry; }
+
   switch(format) {
     /* Define new formats here */
     ABS_FMT(UVC_FRAME_FORMAT_ANY, 2,
       {UVC_FRAME_FORMAT_UNCOMPRESSED, UVC_FRAME_FORMAT_COMPRESSED})
 
-    ABS_FMT(UVC_FRAME_FORMAT_UNCOMPRESSED, 8,
+    ABS_FMT(UVC_FRAME_FORMAT_UNCOMPRESSED, 10,
       {UVC_FRAME_FORMAT_YUYV, UVC_FRAME_FORMAT_UYVY, UVC_FRAME_FORMAT_GRAY8,
        UVC_FRAME_FORMAT_GRAY16, UVC_FRAME_FORMAT_NV12, UVC_FRAME_FORMAT_P010,
-       UVC_FRAME_FORMAT_BGR, UVC_FRAME_FORMAT_RGB})
+       UVC_FRAME_FORMAT_BGR, UVC_FRAME_FORMAT_RGB,
+       UVC_FRAME_FORMAT_I420, UVC_FRAME_FORMAT_NV21})
     FMT(UVC_FRAME_FORMAT_YUYV,
       {'Y',  'U',  'Y',  '2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
     FMT(UVC_FRAME_FORMAT_UYVY,
       {'U',  'Y',  'V',  'Y', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
-    FMT(UVC_FRAME_FORMAT_GRAY8,
-      {'Y',  '8',  '0',  '0', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
+    /* Y800 is the canonical FourCC, but many devices report "Y8  " instead */
+    FMT_ALT(UVC_FRAME_FORMAT_GRAY8,
+      ({'Y',  '8',  '0',  '0', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}),
+      ({'Y',  '8',  ' ',  ' ', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}))
     FMT(UVC_FRAME_FORMAT_GRAY16,
       {'Y',  '1',  '6',  ' ', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
     FMT(UVC_FRAME_FORMAT_NV12,
       {'N',  'V',  '1',  '2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
     FMT(UVC_FRAME_FORMAT_P010,
       {'P',  '0',  '1',  '0', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
+    FMT(UVC_FRAME_FORMAT_I420,
+      {'I',  '4',  '2',  '0', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
+    FMT(UVC_FRAME_FORMAT_NV21,
+      {'N',  'V',  '2',  '1', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71})
     FMT(UVC_FRAME_FORMAT_BGR,
       {0x7d, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70})
     FMT(UVC_FRAME_FORMAT_RGB,
@@ -148,6 +167,17 @@ struct format_table_entry *_get_format_entry(enum uvc_frame_format format) {
 
   #undef ABS_FMT
   #undef FMT
+  #undef FMT_ALT
+  #undef UNPAREN
+}
+
+static int _uvc_format_entry_has_guid(const struct format_table_entry *format,
+                                      const uint8_t guid[16]) {
+  if (format->abstract_fmt)
+    return 0;
+  if (!memcmp(guid, format->guid, 16))
+    return 1;
+  return format->alt_guid && !memcmp(guid, format->alt_guid, 16);
 }
 
 static uint8_t _uvc_frame_format_matches_guid(enum uvc_frame_format fmt, uint8_t guid[16]) {
@@ -158,7 +188,7 @@ static uint8_t _uvc_frame_format_matches_guid(enum uvc_frame_format fmt, uint8_t
   if (!format)
     return 0;
 
-  if (!format->abstract_fmt && !memcmp(guid, format->guid, 16))
+  if (_uvc_format_entry_has_guid(format, guid))
     return 1;
 
   for (child_idx = 0; child_idx < format->children_count; child_idx++) {
@@ -169,15 +199,20 @@ static uint8_t _uvc_frame_format_matches_guid(enum uvc_frame_format fmt, uint8_t
   return 0;
 }
 
-static enum uvc_frame_format uvc_frame_format_for_guid(uint8_t guid[16]) {
+/** Look up the frame format matching a UVC format GUID.
+ * @ingroup streaming
+ *
+ * @param guid 16-byte format GUID, as found in a format descriptor
+ * @return The matching frame format, or UVC_FRAME_FORMAT_UNKNOWN if the GUID
+ * is not one libuvc knows about
+ */
+enum uvc_frame_format uvc_frame_format_for_guid(uint8_t guid[16]) {
   struct format_table_entry *format;
   enum uvc_frame_format fmt;
 
   for (fmt = 0; fmt < UVC_FRAME_FORMAT_COUNT; ++fmt) {
     format = _get_format_entry(fmt);
-    if (!format || format->abstract_fmt)
-      continue;
-    if (!memcmp(format->guid, guid, 16))
+    if (format && _uvc_format_entry_has_guid(format, guid))
       return format->format;
   }
 
@@ -196,16 +231,18 @@ uvc_error_t uvc_query_stream_ctrl(
     uvc_stream_ctrl_t *ctrl,
     uint8_t probe,
     enum uvc_req_code req) {
-  uint8_t buf[34];
+  uint8_t buf[48];
   size_t len;
   uvc_error_t err;
 
   memset(buf, 0, sizeof(buf));
 
-  if (devh->info->ctrl_if.bcdUVC >= 0x0110)
+  if (devh->info->ctrl_if.bcdUVC < 0x0110)
+    len = 26;
+  else if (devh->info->ctrl_if.bcdUVC < 0x0150)
     len = 34;
   else
-    len = 26;
+    len = 48;
 
   /* prepare for a SET transfer */
   if (req == UVC_SET_CUR) {
@@ -221,8 +258,8 @@ uvc_error_t uvc_query_stream_ctrl(
     INT_TO_DW(ctrl->dwMaxVideoFrameSize, buf + 18);
     INT_TO_DW(ctrl->dwMaxPayloadTransferSize, buf + 22);
 
-    if (len == 34) {
-      INT_TO_DW ( ctrl->dwClockFrequency, buf + 26 );
+    if (len >= 34) {
+      INT_TO_DW(ctrl->dwClockFrequency, buf + 26);
       buf[30] = ctrl->bmFramingInfo;
       buf[31] = ctrl->bPreferredVersion;
       buf[32] = ctrl->bMinVersion;
@@ -250,17 +287,17 @@ uvc_error_t uvc_query_stream_ctrl(
     ctrl->bmHint = SW_TO_SHORT(buf);
     ctrl->bFormatIndex = buf[2];
     ctrl->bFrameIndex = buf[3];
-    ctrl->dwFrameInterval = DW_TO_INT(buf + 4);
+    ctrl->dwFrameInterval = DW_TO_UINT32(buf + 4);
     ctrl->wKeyFrameRate = SW_TO_SHORT(buf + 8);
     ctrl->wPFrameRate = SW_TO_SHORT(buf + 10);
     ctrl->wCompQuality = SW_TO_SHORT(buf + 12);
     ctrl->wCompWindowSize = SW_TO_SHORT(buf + 14);
     ctrl->wDelay = SW_TO_SHORT(buf + 16);
-    ctrl->dwMaxVideoFrameSize = DW_TO_INT(buf + 18);
-    ctrl->dwMaxPayloadTransferSize = DW_TO_INT(buf + 22);
+    ctrl->dwMaxVideoFrameSize = DW_TO_UINT32(buf + 18);
+    ctrl->dwMaxPayloadTransferSize = DW_TO_UINT32(buf + 22);
 
-    if (len == 34) {
-      ctrl->dwClockFrequency = DW_TO_INT ( buf + 26 );
+    if (len >= 34) {
+      ctrl->dwClockFrequency = DW_TO_UINT32(buf + 26);
       ctrl->bmFramingInfo = buf[30];
       ctrl->bPreferredVersion = buf[31];
       ctrl->bMinVersion = buf[32];
@@ -330,8 +367,8 @@ uvc_error_t uvc_query_still_ctrl(
     still_ctrl->bFormatIndex = buf[0];
     still_ctrl->bFrameIndex = buf[1];
     still_ctrl->bCompressionIndex = buf[2];
-    still_ctrl->dwMaxVideoFrameSize = DW_TO_INT(buf + 3);
-    still_ctrl->dwMaxPayloadTransferSize = DW_TO_INT(buf + 7);
+    still_ctrl->dwMaxVideoFrameSize = DW_TO_UINT32(buf + 3);
+    still_ctrl->dwMaxPayloadTransferSize = DW_TO_UINT32(buf + 7);
   }
 
   return UVC_SUCCESS;
@@ -407,6 +444,20 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
   return UVC_SUCCESS;
 }
 
+/** @brief Gets current stream control block
+ * @ingroup streaming
+ *
+ * This may be executed whether or not the stream is running.
+ *
+ * @param[in] strmh Stream handle
+ * @param[out] ctrl Current control block
+ */
+uvc_error_t uvc_stream_get_current_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl) {
+
+    *ctrl = strmh->cur_ctrl;
+    return UVC_SUCCESS;
+}
+
 /** @internal
  * @brief Find the descriptor for a specific frame configuration
  * @param stream_if Stream interface
@@ -465,7 +516,8 @@ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
  * @param[in] format_class Type of streaming format
  * @param[in] width Desired frame width
  * @param[in] height Desired frame height
- * @param[in] fps Frame rate, frames per second
+ * @param[in] fps Frame rate, frames per second, or 0 for the highest rate
+ *                the camera offers (the first it lists)
  */
 uvc_error_t uvc_get_stream_ctrl_format_size(
     uvc_device_handle_t *devh,
@@ -511,12 +563,17 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
             }
           }
         } else {
-          uint32_t interval_100ns = 10000000 / fps;
+          /* A range of intervals, of which fps 0 takes the first, as above:
+           * the shortest. */
+          uint32_t interval_100ns =
+              fps ? 10000000 / fps : frame->dwMinFrameInterval;
           uint32_t interval_offset = interval_100ns - frame->dwMinFrameInterval;
 
+          /* A zero step, from a broken descriptor, allows the whole range
+           * rather than divide by zero. */
           if (interval_100ns >= frame->dwMinFrameInterval
               && interval_100ns <= frame->dwMaxFrameInterval
-              && !(interval_offset
+              && !(interval_offset && frame->dwFrameIntervalStep
                    && (interval_offset % frame->dwFrameIntervalStep))) {
 
             ctrl->bmHint = (1 << 0);
@@ -596,8 +653,7 @@ static int _uvc_stream_params_negotiated(
   uvc_stream_ctrl_t *required,
   uvc_stream_ctrl_t *actual) {
     return required->bFormatIndex == actual->bFormatIndex &&
-    required->bFrameIndex == actual->bFrameIndex &&
-    required->dwMaxPayloadTransferSize >= actual->dwMaxPayloadTransferSize;
+    required->bFrameIndex == actual->bFrameIndex;
 }
 
 /** @internal
@@ -660,14 +716,15 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   pthread_mutex_lock(&strmh->cb_mutex);
 
   (void)clock_gettime(CLOCK_MONOTONIC, &strmh->capture_time_finished);
-  
+
   /* Capture CLOCK_BOOTTIME timestamp for frame finish */
+  strmh->capture_boottime_finished = 0;
+#ifdef CLOCK_BOOTTIME
   struct timespec boottime_ts;
   if (clock_gettime(CLOCK_BOOTTIME, &boottime_ts) == 0) {
     strmh->capture_boottime_finished = (uint64_t)boottime_ts.tv_sec * 1000000000ULL + (uint64_t)boottime_ts.tv_nsec;
-  } else {
-    strmh->capture_boottime_finished = 0;
   }
+#endif
 
   /* Capture CLOCK_REALTIME timestamp for frame finish */
   struct timespec realtime_ts;
@@ -763,47 +820,69 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
 
     header_info = payload[1];
 
-    if (header_info & 0x40) {
+    if (header_info & UVC_STREAM_ERR) {
       UVC_DEBUG("bad packet: error bit set");
       return;
     }
 
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0) {
+    if (strmh->fid != (header_info & UVC_STREAM_FID) && strmh->got_bytes != 0) {
       /* The frame ID bit was flipped, but we have image data sitting
          around from prior transfers. This means the camera didn't send
          an EOF for the last transfer of the previous frame. */
       _uvc_swap_buffers(strmh);
     }
 
-    strmh->fid = header_info & 1;
+    strmh->fid = (uint8_t) (header_info & UVC_STREAM_FID);
 
-    if (header_info & (1 << 2)) {
-      strmh->pts = DW_TO_INT(payload + variable_offset);
+    /* The PTS and SCR fields are announced by the flags byte but their
+       presence is not implied by it: bLength has to actually cover them.
+       A device that sets either bit on a two-byte header sends the reads
+       below off the end of the packet. */
+    if (header_info & UVC_STREAM_PTS) {
+      if (header_len < variable_offset + 4) {
+        UVC_DEBUG("bogus packet: PTS flag set but header_len=%zd", header_len);
+        return;
+      }
+      strmh->pts = DW_TO_UINT32(payload + variable_offset);
       variable_offset += 4;
     }
 
-    if (header_info & (1 << 3)) {
+    if (header_info & UVC_STREAM_SCR) {
       /** @todo read the SOF token counter */
-      strmh->last_scr = DW_TO_INT(payload + variable_offset);
+      if (header_len < variable_offset + 6) {
+        UVC_DEBUG("bogus packet: SCR flag set but header_len=%zd", header_len);
+        return;
+      }
+      strmh->last_scr = DW_TO_UINT32(payload + variable_offset);
       variable_offset += 6;
     }
 
     if (header_len > variable_offset) {
         // Metadata is attached to header
         size_t meta_len = header_len - variable_offset;
-        if (strmh->meta_got_bytes + meta_len > LIBUVC_XFER_META_BUF_SIZE)
-          meta_len = LIBUVC_XFER_META_BUF_SIZE - strmh->meta_got_bytes; /* Avoid overflow. */
+        /* Clamp to the space left. Subtracting the other way round would
+           underflow once meta_got_bytes reached the limit, since both are
+           size_t. */
+        if (strmh->meta_got_bytes >= LIBUVC_XFER_META_BUF_SIZE)
+          meta_len = 0;
+        else if (meta_len > LIBUVC_XFER_META_BUF_SIZE - strmh->meta_got_bytes)
+          meta_len = LIBUVC_XFER_META_BUF_SIZE - strmh->meta_got_bytes;
         memcpy(strmh->meta_outbuf + strmh->meta_got_bytes, payload + variable_offset, meta_len);
         strmh->meta_got_bytes += meta_len;
     }
   }
 
   if (data_len > 0) {
-    if (strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize)
-      data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes; /* Avoid overflow. */
+    /* Clamp to the space left in the frame buffer, guarding the subtraction
+       the same way as the metadata copy above. */
+    if (strmh->got_bytes >= strmh->cur_ctrl.dwMaxVideoFrameSize)
+      data_len = 0;
+    else if (data_len > strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes)
+      data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes;
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
-    if (header_info & (1 << 1) || strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize) {
+
+    if (header_info & UVC_STREAM_EOF || strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize) {
       /* The EOF bit is set, so publish the complete frame */
       _uvc_swap_buffers(strmh);
     }
@@ -825,7 +904,7 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
   switch (transfer->status) {
   case LIBUSB_TRANSFER_COMPLETED:
-    if (transfer->num_iso_packets == 0) {
+    if (transfer->type != LIBUSB_TRANSFER_TYPE_ISOCHRONOUS) {
       /* This is a bulk mode transfer, so it just has one payload transfer */
       _uvc_process_payload(strmh, transfer->buffer, transfer->actual_length);
     } else {
@@ -839,14 +918,13 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
         pkt = transfer->iso_packet_desc + packet_id;
 
         if (pkt->status != 0) {
-          UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
+          UVC_DEBUG("bad packet (isochronous transfer); pkt_id=%d status: %s(%d), actual_length=%d", packet_id, libusb_error_name(pkt->status), pkt->status, pkt->actual_length);
           continue;
         }
 
         pktbuf = libusb_get_iso_packet_buffer_simple(transfer, packet_id);
 
         _uvc_process_payload(strmh, pktbuf, pkt->actual_length);
-
       }
     }
     break;
@@ -1144,6 +1222,7 @@ uvc_error_t uvc_stream_start(
   isochronous = interface->num_altsetting > 1;
 
   if (isochronous) {
+    UVC_DEBUG("isochronous transfer mode:  num_altsetting=%d", interface->num_altsetting);
     /* For isochronous streaming, we choose an appropriate altsetting for the endpoint
      * and set up several transfers */
     const struct libusb_interface_descriptor *altsetting = 0;
@@ -1191,6 +1270,11 @@ uvc_error_t uvc_stream_start(
         }
       }
 
+      /* Skip altsettings without bandwidth, like the zero-bandwidth alt 0.
+       * Picking one would divide by zero below. */
+      if (endpoint_bytes_per_packet == 0)
+        continue;
+
       if (endpoint_bytes_per_packet >= config_bytes_per_packet) {
         /* Transfers will be at most one frame long: Divide the maximum frame size
          * by the size of the endpoint and round up */
@@ -1198,8 +1282,8 @@ uvc_error_t uvc_stream_start(
                                 endpoint_bytes_per_packet - 1) / endpoint_bytes_per_packet;
 
         /* But keep a reasonable limit: Otherwise we start dropping data */
-        if (packets_per_transfer > 32)
-          packets_per_transfer = 32;
+        if (packets_per_transfer > LIBUVC_PACKETS_PER_TRANSFER_MAX)
+          packets_per_transfer = LIBUVC_PACKETS_PER_TRANSFER_MAX;
         
         total_transfer_size = packets_per_transfer * endpoint_bytes_per_packet;
         break;
@@ -1221,8 +1305,8 @@ uvc_error_t uvc_stream_start(
       goto fail;
     }
 
-    /* Set up the transfers */
-    for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
+  /* Set up the transfers */
+  for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
       transfer = libusb_alloc_transfer(packets_per_transfer);
       strmh->transfers[transfer_id] = transfer;      
       strmh->transfer_bufs[transfer_id] = malloc(total_transfer_size);
@@ -1269,10 +1353,21 @@ uvc_error_t uvc_stream_start(
   }
 
   if ( ret != UVC_SUCCESS && transfer_id >= 0 ) {
+    int num_submitted = transfer_id;
+
     for ( ; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
       free ( strmh->transfers[transfer_id]->buffer );
       libusb_free_transfer ( strmh->transfers[transfer_id]);
       strmh->transfers[transfer_id] = 0;
+    }
+
+    /* If no transfer could be submitted, the stream would never deliver a
+     * frame: stop it (this also ends the callback thread) and report the
+     * error. Otherwise carry on with the transfers that are in flight. */
+    if (num_submitted == 0) {
+      uvc_stream_stop(strmh);
+      UVC_EXIT(ret);
+      return ret;
     }
     ret = UVC_SUCCESS;
   }
@@ -1350,7 +1445,7 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
    * is going to be reopen_on_change anyway
    */
 
-  frame_desc = uvc_find_frame_desc(strmh->devh, strmh->cur_ctrl.bFormatIndex,
+  frame_desc = uvc_find_frame_desc_stream(strmh, strmh->cur_ctrl.bFormatIndex,
 				   strmh->cur_ctrl.bFrameIndex);
 
   frame->frame_format = strmh->frame_format;
@@ -1366,6 +1461,8 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
     frame->step = frame->width * 2;
     break;
   case UVC_FRAME_FORMAT_NV12:
+  case UVC_FRAME_FORMAT_NV21:
+  case UVC_FRAME_FORMAT_I420:
     frame->step = frame->width;
     break;
   case UVC_FRAME_FORMAT_P010:
@@ -1382,6 +1479,7 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
     break;
   }
 
+  frame->source = strmh->devh;
   frame->sequence = strmh->hold_seq;
   frame->capture_time_finished = strmh->capture_time_finished;
   frame->capture_boottime_finished = strmh->capture_boottime_finished;
@@ -1565,6 +1663,9 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 
   if (strmh->frame.data)
     free(strmh->frame.data);
+
+  if (strmh->frame.metadata)
+    free(strmh->frame.metadata);
 
   free(strmh->outbuf);
   free(strmh->holdbuf);

@@ -1,5 +1,4 @@
-#!/usr/bin/env python
-from __future__ import print_function
+#!/usr/bin/env python3
 from collections import OrderedDict
 import getopt
 import sys
@@ -24,7 +23,7 @@ yaml.add_representer(OrderedDict, ordered_dict_presenter)
 def dict_constructor(loader, node):
     return OrderedDict(loader.construct_pairs(node))
 _mapping_tag = yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
-yaml.add_constructor(_mapping_tag, dict_constructor)
+yaml.add_constructor(_mapping_tag, dict_constructor, Loader=yaml.SafeLoader)
 
 class IntField(object):
     def __init__(self, name, position, length, signed):
@@ -47,7 +46,7 @@ class IntField(object):
         elif self.length == 2:
             return "*{0} = SW_TO_SHORT(data + {1});".format(self.name, self.position)
         elif self.length == 4:
-            return "*{0} = DW_TO_INT(data + {1});".format(self.name, self.position)
+            return "*{0} = DW_TO_UINT32(data + {1});".format(self.name, self.position)
 
     def setter_sig(self):
         return "{0} {1}".format(self.user_type, self.name)
@@ -66,10 +65,6 @@ class IntField(object):
             rep.append(('signed', True))
         return rep
 
-    @staticmethod
-    def load(spec):
-        return IntField(spec['name'], spec['position'], spec['length'], spec['signed'] if signed in spec else False)
-
 def load_field(name, spec):
     if spec['type'] == 'int':
         return IntField(name, spec['position'], spec['length'], spec.get('signed', False))
@@ -84,23 +79,28 @@ GETTER_TEMPLATE = """/** @ingroup ctrl
  */
 uvc_error_t uvc_get_{control_name}(uvc_device_handle_t *devh, {args_signature}, enum uvc_req_code req_code) {{
   uint8_t data[{control_length}];
-  uvc_error_t ret;
+  const {unit_type} *unit = {unit_getter}(devh);
+  int ret;
+
+  if (!unit)
+    return UVC_ERROR_NOT_SUPPORTED;
 
   ret = libusb_control_transfer(
     devh->usb_devh,
     REQ_TYPE_GET, req_code,
     {control_code} << 8,
-    {unit_fn} << 8 | devh->info->ctrl_if.bInterfaceNumber,
+    unit->{unit_id} << 8 | devh->info->ctrl_if.bInterfaceNumber,
     data,
     sizeof(data),
     0);
 
-  if (ret == sizeof(data)) {{
-    {unpack}
-    return UVC_SUCCESS;
-  }} else {{
+  if (ret < 0)
     return ret;
-  }}
+  if (ret != sizeof(data))
+    return UVC_ERROR_IO;
+
+  {unpack}
+  return UVC_SUCCESS;
 }}
 """
 
@@ -111,7 +111,11 @@ SETTER_TEMPLATE = """/** @ingroup ctrl
  */
 uvc_error_t uvc_set_{control_name}(uvc_device_handle_t *devh, {args_signature}) {{
   uint8_t data[{control_length}];
-  uvc_error_t ret;
+  const {unit_type} *unit = {unit_getter}(devh);
+  int ret;
+
+  if (!unit)
+    return UVC_ERROR_NOT_SUPPORTED;
 
   {pack}
 
@@ -119,15 +123,17 @@ uvc_error_t uvc_set_{control_name}(uvc_device_handle_t *devh, {args_signature}) 
     devh->usb_devh,
     REQ_TYPE_SET, UVC_SET_CUR,
     {control_code} << 8,
-    {unit_fn} << 8 | devh->info->ctrl_if.bInterfaceNumber,
+    unit->{unit_id} << 8 | devh->info->ctrl_if.bInterfaceNumber,
     data,
     sizeof(data),
     0);
 
-  if (ret == sizeof(data))
-    return UVC_SUCCESS;
-  else
+  if (ret < 0)
     return ret;
+  if (ret != sizeof(data))
+    return UVC_ERROR_IO;
+
+  return UVC_SUCCESS;
 }}
 """
 
@@ -150,7 +156,7 @@ def gen_ctrl(unit_name, unit, control_name, control):
 
     get_args_signature = ', '.join([field.getter_sig() for (field, desc) in fields])
     set_args_signature = ', '.join([field.setter_sig() for (field, desc) in fields])
-    unpack = "\n    ".join([field.unpack() for (field, desc) in fields])
+    unpack = "\n  ".join([field.unpack() for (field, desc) in fields])
     pack = "\n  ".join([field.pack() for (field, desc) in fields])
 
     get_gen_doc_raw = None
@@ -183,11 +189,20 @@ def gen_ctrl(unit_name, unit, control_name, control):
 
     control_code = 'UVC_' + unit['control_prefix'] + '_' + control['control'] + '_CONTROL'
 
-    unit_fn = "uvc_get_camera_terminal(devh)->bTerminalID" if (unit_name == "camera_terminal") else ("uvc_get_" + unit_name + "s(devh)->bUnitID")
+    if unit_name == "camera_terminal":
+        unit_type = "uvc_input_terminal_t"
+        unit_getter = "uvc_get_camera_terminal"
+        unit_id = "bTerminalID"
+    else:
+        unit_type = "uvc_" + unit_name + "_t"
+        unit_getter = "uvc_get_" + unit_name + "s"
+        unit_id = "bUnitID"
 
     return GETTER_TEMPLATE.format(
         unit=unit,
-        unit_fn=unit_fn,
+        unit_type=unit_type,
+        unit_getter=unit_getter,
+        unit_id=unit_id,
         control_name=control_name,
         control_code=control_code,
         control_length=control['length'],
@@ -196,7 +211,9 @@ def gen_ctrl(unit_name, unit, control_name, control):
         gen_doc=get_gen_doc,
         unpack=unpack) + "\n\n" + SETTER_TEMPLATE.format(
             unit=unit,
-            unit_fn=unit_fn,
+            unit_type=unit_type,
+            unit_getter=unit_getter,
+            unit_id=unit_id,
             control_name=control_name,
             control_code=control_code,
             control_length=control['length'],
@@ -241,6 +258,10 @@ def export_unit(unit):
     unit_out['controls'] = OrderedDict([fmt_ctrl(ctrl_name, ctrl_details) for ctrl_name, ctrl_details in unit['controls'].items()])
     return unit_out
 
+def usage():
+    print("Usage: {0} [-i|--input FILE]... (def|decl|yaml)".format(sys.argv[0]),
+          file=sys.stderr)
+
 if __name__ == '__main__':
     try:
         opts, args = getopt.getopt(sys.argv[1:], "hi:", ["help", "input="])
@@ -273,8 +294,8 @@ if __name__ == '__main__':
     def iterunits():
         for input_file in inputs:
             with open(input_file, "r") as fp:
-                units = yaml.load(fp)['units']
-                for unit_name, unit_details in units.iteritems():
+                units = yaml.load(fp, Loader=yaml.SafeLoader)['units']
+                for unit_name, unit_details in units.items():
                     yield unit_name, unit_details
 
     if mode == 'def':
@@ -297,6 +318,6 @@ static const int REQ_TYPE_GET = 0xa1;
         sys.exit(0)
 
     for unit_name, unit_details in iterunits():
-        for control_name, control_details in unit_details['controls'].iteritems():
+        for control_name, control_details in unit_details['controls'].items():
             code = fun(unit_name, unit_details, control_name, control_details)
             print(code)

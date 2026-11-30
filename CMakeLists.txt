@@ -1,6 +1,6 @@
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.21)
 project(libuvc
-  VERSION 0.0.7
+  VERSION 0.0.9
   LANGUAGES C
 )
 
@@ -24,6 +24,38 @@ endif()
 option(BUILD_EXAMPLE "Build example program" ON)
 option(BUILD_TEST "Build test program" OFF)
 option(ENABLE_UVC_DEBUGGING "Enable UVC debugging" OFF)
+option(DISABLE_JPEG "Disable JPEG support" OFF)
+option(ENABLE_WARNINGS "Build with a common set of compiler warnings enabled" ON)
+option(WARNINGS_AS_ERRORS "Turn compiler warnings into errors (used by CI)" OFF)
+option(BUILD_TESTING "Build the unit tests" OFF)
+option(BUILD_FUZZERS "Build the libFuzzer targets (requires clang)" OFF)
+option(ENABLE_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(LIBUVC_INSTALL "Generate the install rules" ON)
+set(LIBUVC_NUM_TRANSFER_BUFS "" CACHE STRING
+  "Number of transfers queued per stream (empty: 100, or 20 on macOS)")
+set(LIBUVC_PACKETS_PER_TRANSFER_MAX "" CACHE STRING
+  "Maximum isochronous packets per transfer (empty: 32); lower it if streaming fails with ENOMEM, e.g. on Android")
+
+# Applied to every target defined below, including the example and test
+# programs. Kept off for MSVC, which does not understand these flags.
+if(ENABLE_WARNINGS AND NOT MSVC)
+  add_compile_options(-Wall)
+endif()
+if(WARNINGS_AS_ERRORS)
+  if(MSVC)
+    add_compile_options(/WX)
+  else()
+    add_compile_options(-Werror)
+  endif()
+endif()
+
+# Applied to the whole build, not just the tests: an out-of-bounds read
+# inside the library is only caught if the library itself is instrumented.
+if(ENABLE_SANITIZERS)
+  set(uvc_sanitizer_flags -fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_compile_options(${uvc_sanitizer_flags})
+  add_link_options(${uvc_sanitizer_flags})
+endif()
 
 set(libuvc_DESCRIPTION "A cross-platform library for USB video devices")
 set(libuvc_URL "https://github.com/libuvc/libuvc")
@@ -41,14 +73,18 @@ set(SOURCES
 
 find_package(LibUSB)
 
-# JpegPkg name to differ from shipped with CMake
-find_package(JpegPkg QUIET)
-if(JPEG_FOUND)
-  message(STATUS "Building libuvc with JPEG support.")
-  set(LIBUVC_HAS_JPEG TRUE)
-  list(APPEND SOURCES src/frame-mjpeg.c)
+if(DISABLE_JPEG)
+  message(STATUS "libuvc will not support JPEG decoding.")
 else()
-  message(WARNING "JPEG not found. libuvc will not support JPEG decoding.")
+  # JpegPkg name to differ from shipped with CMake
+  find_package(JpegPkg QUIET)
+  if(JPEG_FOUND)
+    message(STATUS "Building libuvc with JPEG support.")
+    set(LIBUVC_HAS_JPEG TRUE)
+    list(APPEND SOURCES src/frame-mjpeg.c)
+  else()
+    message(WARNING "JPEG not found. libuvc will not support JPEG decoding.")
+  endif()
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -126,20 +162,33 @@ foreach(target_name IN LISTS UVC_TARGETS)
   set_target_properties(${target_name} PROPERTIES
       PUBLIC_HEADER "include/libuvc/libuvc.h;${CMAKE_CURRENT_BINARY_DIR}/include/libuvc/libuvc_config.h"
   )
+  foreach(tuning IN ITEMS LIBUVC_NUM_TRANSFER_BUFS LIBUVC_PACKETS_PER_TRANSFER_MAX)
+    if(NOT "${${tuning}}" STREQUAL "")
+      target_compile_definitions(${target_name}
+        PRIVATE
+          ${tuning}=${${tuning}}
+      )
+    endif()
+  endforeach()
   if(ENABLE_UVC_DEBUGGING)
     target_compile_definitions(${target_name}
       PRIVATE
         UVC_DEBUGGING
     )
-    find_library(
-            log-lib
-            log
-    )
-    target_link_libraries(
-            ${target_name}
-            PRIVATE
-            ${log-lib}
-    )
+    # UVC_DEBUG goes to logcat on Android and to stderr elsewhere, so only
+    # Android needs liblog. Looking it up unconditionally left non-Android
+    # builds linking against log-lib-NOTFOUND.
+    if(ANDROID)
+      find_library(
+              log-lib
+              log
+      )
+      target_link_libraries(
+              ${target_name}
+              PRIVATE
+              ${log-lib}
+      )
+    endif()
   endif()
 endforeach()
 
@@ -154,6 +203,10 @@ if(BUILD_EXAMPLE)
 endif()
 
 if(BUILD_TEST)
+  # Only the test program is C++; the library itself is C, so do not
+  # require a C++ compiler unless the test is actually built.
+  enable_language(CXX)
+
   # OpenCV defines targets with transitive dependencies not with namespaces but using opencv_ prefix. 
   # This targets provide necessary include directories and linked flags.
   find_package(OpenCVPkg REQUIRED
@@ -162,7 +215,7 @@ if(BUILD_TEST)
       opencv_highgui
   )
 
-  add_executable(uvc_test src/test.c)
+  add_executable(uvc_test src/test.cxx)
   target_link_libraries(uvc_test
     PRIVATE
       LibUVC::UVC
@@ -171,60 +224,71 @@ if(BUILD_TEST)
   )
 endif()
 
-
-include(GNUInstallDirs)
-set(CMAKE_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/libuvc)
-
-install(
-  TARGETS ${UVC_TARGETS}
-  EXPORT libuvcTargets
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libuvc
-)
-
-install(EXPORT libuvcTargets
-  FILE libuvcTargets.cmake
-  NAMESPACE LibUVC::
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-install(FILES 
-    cmake/FindLibUSB.cmake
-    cmake/FindJpegPkg.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-include(CMakePackageConfigHelpers)
-write_basic_package_version_file(libuvcConfigVersion.cmake
-  COMPATIBILITY AnyNewerVersion
-)
-
-install(FILES
-  ${CMAKE_CURRENT_BINARY_DIR}/libuvcConfigVersion.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-if(JPEG_FOUND)
-  # If we have used JPEG library we need to 
-  # add linker flag for it in config file for pkgconfig
-  set(PKGCONFIG_JPEG_LDFLAG "-ljpeg")
+if(BUILD_TESTING)
+  # enable_language(CXX) happens inside test/, so a build with
+  # BUILD_TESTING=OFF never requires a C++ compiler.
+  enable_testing()
+  add_subdirectory(test)
 endif()
 
-configure_file(libuvc.pc.in
-  ${PROJECT_BINARY_DIR}/libuvc.pc
-  @ONLY
-)
 
-install(FILES
-  ${CMAKE_CURRENT_BINARY_DIR}/libuvc.pc
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
-)
+# A parent project that uses libuvc with add_subdirectory() and builds libusb
+# itself, providing it as a target of its own, has to turn LIBUVC_INSTALL off:
+# the exported targets can only depend on IMPORTED targets, like the ones the
+# find modules create, and CMake refuses to generate the build otherwise.
+if(LIBUVC_INSTALL)
+  include(GNUInstallDirs)
+  set(CMAKE_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/libuvc)
 
-install(FILES libuvcConfig.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
+  install(
+    TARGETS ${UVC_TARGETS}
+    EXPORT libuvcTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libuvc
+  )
 
+  install(EXPORT libuvcTargets
+    FILE libuvcTargets.cmake
+    NAMESPACE LibUVC::
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
 
+  install(FILES 
+      cmake/FindLibUSB.cmake
+      cmake/FindJpegPkg.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+
+  include(CMakePackageConfigHelpers)
+  write_basic_package_version_file(libuvcConfigVersion.cmake
+    COMPATIBILITY AnyNewerVersion
+  )
+
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/libuvcConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+
+  if(JPEG_FOUND)
+    # If we have used JPEG library we need to 
+    # add linker flag for it in config file for pkgconfig
+    set(PKGCONFIG_JPEG_LDFLAG "-ljpeg")
+  endif()
+
+  configure_file(libuvc.pc.in
+    ${PROJECT_BINARY_DIR}/libuvc.pc
+    @ONLY
+  )
+
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/libuvc.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+  )
+
+  install(FILES libuvcConfig.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+endif()

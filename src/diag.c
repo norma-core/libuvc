@@ -149,13 +149,16 @@ void uvc_print_diag(uvc_device_handle_t *devh, FILE *stream) {
     int stream_idx = 0;
 
     uvc_device_descriptor_t *desc;
-    uvc_get_device_descriptor(devh->dev, &desc);
 
-    fprintf(stream, "DEVICE CONFIGURATION (%04x:%04x/%s) ---\n",
-        desc->idVendor, desc->idProduct,
-        desc->serialNumber ? desc->serialNumber : "[none]");
+    if (uvc_get_device_descriptor(devh->dev, &desc) == UVC_SUCCESS) {
+      fprintf(stream, "DEVICE CONFIGURATION (%04x:%04x/%s) ---\n",
+          desc->idVendor, desc->idProduct,
+          desc->serialNumber ? desc->serialNumber : "[none]");
 
-    uvc_free_device_descriptor(desc);
+      uvc_free_device_descriptor(desc);
+    } else {
+      fprintf(stream, "DEVICE CONFIGURATION (unknown device) ---\n");
+    }
 
     fprintf(stream, "Status: %s\n", devh->streams ? "streaming" : "idle");
 
@@ -291,10 +294,8 @@ void uvc_print_frameformats(uvc_device_handle_t *devh) {
 
   if (devh->info->ctrl_if.bcdUVC) {
     uvc_streaming_interface_t *stream_if;
-    int stream_idx = 0;
     DL_FOREACH(devh->info->stream_ifs, stream_if) {
       uvc_format_desc_t *fmt_desc;
-      ++stream_idx;
 
       DL_FOREACH(stream_if->format_descs, fmt_desc) {
         uvc_frame_desc_t *frame_desc;
